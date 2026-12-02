@@ -39,6 +39,7 @@
 #include "intel_cdclk.h"
 #include "intel_display_core.h"
 #include "intel_display_types.h"
+#include "intel_dv_lab_policy.h"
 #include "intel_dp_tunnel.h"
 #include "intel_fb.h"
 #include "intel_global_state.h"
@@ -63,6 +64,21 @@ int intel_digital_connector_atomic_get_property(struct drm_connector *connector,
 	struct intel_display *display = to_intel_display(connector->dev);
 	const struct intel_digital_connector_state *intel_conn_state =
 		to_intel_digital_connector_state(state);
+
+	if (to_intel_connector(connector)->dv_lab_property &&
+	    property == to_intel_connector(connector)->dv_lab_property) {
+		*val = intel_conn_state->dv_lab_standard;
+		return 0;
+	}
+	if (property == to_intel_connector(connector)->lldv_format_property) {
+		*val = intel_conn_state->lldv_format;
+		return 0;
+	}
+	if (to_intel_connector(connector)->dv_hdr10_property &&
+	    property == to_intel_connector(connector)->dv_hdr10_property) {
+		*val = intel_conn_state->dv_hdr10_deep_color;
+		return 0;
+	}
 
 	if (property == display->properties.force_audio)
 		*val = intel_conn_state->force_audio;
@@ -96,6 +112,30 @@ int intel_digital_connector_atomic_set_property(struct drm_connector *connector,
 	struct intel_digital_connector_state *intel_conn_state =
 		to_intel_digital_connector_state(state);
 
+	if (to_intel_connector(connector)->dv_lab_property &&
+	    property == to_intel_connector(connector)->dv_lab_property) {
+		if (val > 1 || connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
+			return -EINVAL;
+		if (val && !display->params.enable_dv_lab)
+			return -EOPNOTSUPP;
+		intel_conn_state->dv_lab_standard = val;
+		return 0;
+	}
+	if (property == to_intel_connector(connector)->lldv_format_property) {
+		if (val > INTEL_LLDV_RGB10)
+			return -EINVAL;
+		intel_conn_state->lldv_format = val;
+		return 0;
+	}
+	if (to_intel_connector(connector)->dv_hdr10_property &&
+	    property == to_intel_connector(connector)->dv_hdr10_property) {
+		if (val > 1 || (connector->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
+			       connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort))
+			return -EINVAL;
+		intel_conn_state->dv_hdr10_deep_color = val;
+		return 0;
+	}
+
 	if (property == display->properties.force_audio) {
 		intel_conn_state->force_audio = val;
 		return 0;
@@ -125,9 +165,22 @@ int intel_digital_connector_atomic_check(struct drm_connector *conn,
 	struct drm_crtc_state *crtc_state;
 
 	intel_hdcp_atomic_check(conn, old_state, new_state);
+	if (new_state->crtc && new_conn_state->lldv_format &&
+	    (new_conn_state->dv_lab_standard || new_conn_state->dv_hdr10_deep_color ||
+	     new_state->hdr_output_metadata || new_state->hdr10plus_metadata))
+		return -EINVAL;
+	if (drm_connector_check_hdr10plus(new_state) ||
+	    (new_state->hdr10plus_metadata && new_conn_state->dv_lab_standard))
+		return -EINVAL;
 
-	if (!new_state->crtc)
+	if (!new_state->crtc) {
+		new_conn_state->dv_lab_standard = false;
+		new_conn_state->lldv_format = 0;
+		new_conn_state->dv_hdr10_deep_color = false;
 		return 0;
+	}
+	if (new_conn_state->dv_lab_standard && new_conn_state->dv_hdr10_deep_color)
+		return -EINVAL;
 
 	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 
@@ -135,7 +188,11 @@ int intel_digital_connector_atomic_check(struct drm_connector *conn,
 	 * These properties are handled by fastset, and might not end
 	 * up in a modeset.
 	 */
-	if (new_conn_state->force_audio != old_conn_state->force_audio ||
+	if (new_conn_state->dv_lab_standard != old_conn_state->dv_lab_standard ||
+	    new_conn_state->lldv_format != old_conn_state->lldv_format ||
+	    !!new_state->hdr10plus_metadata != !!old_state->hdr10plus_metadata ||
+	    new_conn_state->dv_hdr10_deep_color != old_conn_state->dv_hdr10_deep_color ||
+	    new_conn_state->force_audio != old_conn_state->force_audio ||
 	    new_conn_state->broadcast_rgb != old_conn_state->broadcast_rgb ||
 	    new_conn_state->base.colorspace != old_conn_state->base.colorspace ||
 	    new_conn_state->base.picture_aspect_ratio != old_conn_state->base.picture_aspect_ratio ||

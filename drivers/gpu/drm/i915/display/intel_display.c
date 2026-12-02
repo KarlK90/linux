@@ -61,6 +61,7 @@
 #include "intel_cdclk.h"
 #include "intel_cmtg.h"
 #include "intel_color.h"
+#include "intel_color_regs.h"
 #include "intel_crt.h"
 #include "intel_crtc.h"
 #include "intel_crtc_state_dump.h"
@@ -4404,6 +4405,88 @@ static int hsw_compute_linetime_wm(struct intel_atomic_state *state,
 	return 0;
 }
 
+static bool intel_dv_lab_active(const struct intel_crtc_state *state)
+{
+	/* Both Standard DV packet forms carry byte-sensitive tunnel data. */
+	if (state->infoframes.hdmi.vendor.any.oui == HDMI_DOLBY_IEEE_OUI)
+		return state->infoframes.hdmi.vendor.dolby.signal;
+	return state->infoframes.hdmi.vendor.any.oui == HDMI_IEEE_OUI &&
+		state->infoframes.hdmi.vendor.hdmi.dolby_vision;
+}
+
+static int intel_dv_lab_scanout_reject(struct intel_crtc *crtc,
+				     const char *stage, unsigned int reasons)
+{
+	/* Shared budget also bounds TEST_ONLY retries and alternating CRTCs. */
+	static DEFINE_RATELIMIT_STATE(limit, 30 * HZ, 4);
+
+	if (__ratelimit(&limit))
+		drm_err(to_intel_display(crtc)->drm,
+			"DVBridge: scanout rejected errno=%d crtc=%u stage=%s reasons=0x%x\n",
+			-EINVAL, crtc->base.base.id, stage, reasons);
+	return -EINVAL;
+}
+
+static int intel_dv_lab_scanout_check(struct intel_atomic_state *state,
+				     struct intel_crtc *crtc)
+{
+	const struct intel_crtc_state *s = intel_atomic_get_new_crtc_state(state, crtc);
+	struct drm_plane *primary = crtc->base.primary;
+	const struct drm_plane_state *p;
+	const struct intel_plane_state *ip;
+	unsigned int w = s->hw.adjusted_mode.hdisplay;
+	unsigned int h = s->hw.adjusted_mode.vdisplay;
+	unsigned int reasons;
+
+	if (!s->hw.active || !intel_dv_lab_active(s))
+		return 0;
+	/* Refuse color processing/compositing, do not silently bypass a user's LUT. */
+	/* Reason bits: color, dither, VRR, DSC, scaler, plane mask. */
+	reasons = (!!(s->hw.ctm || s->hw.degamma_lut || s->hw.gamma_lut ||
+		       s->pre_csc_lut || s->post_csc_lut ||
+		       (DISPLAY_VER(to_intel_display(crtc)) >= 11 ?
+			(s->csc_mode & (ICL_CSC_ENABLE | ICL_OUTPUT_CSC_ENABLE)) ||
+			(s->gamma_mode & (PRE_CSC_GAMMA_ENABLE | POST_CSC_GAMMA_ENABLE)) :
+			s->gamma_enable || s->csc_enable))) |
+		 (!!s->dither << 1) | (!!s->vrr.enable << 2) |
+		 (!!s->dsc.compression_enable << 3) | (!!s->scaler_state.scaler_users << 4) |
+		 ((s->uapi.plane_mask != drm_plane_mask(primary)) << 5);
+	if (reasons)
+		return intel_dv_lab_scanout_reject(crtc, "crtc", reasons);
+	p = drm_atomic_get_new_plane_state(&state->base, primary);
+	if (!p)
+		p = primary->state; /* unchanged plane, serialized by this CRTC's lock */
+	if (!p || !p->fb)
+		return intel_dv_lab_scanout_reject(crtc, "primary-missing", 1);
+	const bool rgb10 = s->pipe_bpp == 30 &&
+		s->infoframes.hdmi.vendor.any.oui == HDMI_DOLBY_IEEE_OUI &&
+		s->infoframes.hdmi.vendor.dolby.low_latency;
+	const u32 format = p->fb->format->format;
+	const bool format_ok = rgb10 ?
+		(format == DRM_FORMAT_XRGB2101010 || format == DRM_FORMAT_XBGR2101010) :
+		format == DRM_FORMAT_XRGB8888;
+
+	/* Reason bits: route/visible, format, allocation, source, destination,
+	 * rotation, alpha.
+	 */
+	reasons = (p->crtc != &crtc->base || !p->visible) |
+		 ((!format_ok) << 1) |
+		 ((p->fb->width != w || p->fb->height != h) << 2) |
+		 ((p->src_x || p->src_y || p->src_w != (w << 16) || p->src_h != (h << 16)) << 3) |
+		 ((p->crtc_x || p->crtc_y || p->crtc_w != w || p->crtc_h != h) << 4) |
+		 ((p->rotation != DRM_MODE_ROTATE_0) << 5) | ((p->alpha != 0xffff) << 6);
+	if (reasons)
+		return intel_dv_lab_scanout_reject(crtc, "primary-layout", reasons);
+	ip = to_intel_plane_state(p);
+	/* Reason bits: color processing, scaler, forced black, linked plane. */
+	reasons = (!!(p->color_pipeline || ip->hw.ctm || ip->hw.degamma_lut ||
+		       ip->hw.gamma_lut || ip->hw.lut_3d)) |
+		 ((ip->scaler_id >= 0) << 1) | (!!ip->force_black << 2) | (!!ip->planar_linked_plane << 3);
+	if (reasons)
+		return intel_dv_lab_scanout_reject(crtc, "plane-processing", reasons);
+	return 0;
+}
+
 static int intel_crtc_atomic_check(struct intel_atomic_state *state,
 				   struct intel_crtc *crtc)
 {
@@ -4465,8 +4548,11 @@ static int intel_crtc_atomic_check(struct intel_atomic_state *state,
 	ret = intel_psr2_sel_fetch_update(state, crtc);
 	if (ret)
 		return ret;
+	ret = intel_hdmi_hdr10plus_check(state, crtc);
+	if (ret)
+		return ret;
 
-	return 0;
+	return intel_dv_lab_scanout_check(state, crtc);
 }
 
 static int bpc_to_bpp(int bpc)
@@ -5806,11 +5892,17 @@ int intel_modeset_commit_pipes_for_atomic_state(struct intel_atomic_state *state
 	state->internal = true;
 
 	for_each_intel_crtc_in_pipe_mask(display, crtc, pipe_mask) {
+		struct drm_plane_state *primary_state;
 		struct intel_crtc_state *crtc_state =
 			intel_atomic_get_crtc_state(&state->base, crtc);
 
 		if (IS_ERR(crtc_state))
 			return PTR_ERR(crtc_state);
+
+		/* The HDR10+ frame mask is captured before helper expansion. */
+		primary_state = drm_atomic_get_plane_state(&state->base, crtc->base.primary);
+		if (IS_ERR(primary_state))
+			return PTR_ERR(primary_state);
 
 		crtc_state->uapi.connectors_changed = true;
 	}
@@ -5961,6 +6053,18 @@ static void intel_crtc_check_fastset(const struct intel_crtc_state *old_crtc_sta
 {
 	struct intel_display *display = to_intel_display(new_crtc_state);
 	struct intel_crtc *crtc = to_intel_crtc(new_crtc_state->uapi.crtc);
+
+	/* Never transition the private vendor mode through the HDR-only fastset. */
+	if (intel_dv_lab_active(old_crtc_state) != intel_dv_lab_active(new_crtc_state) ||
+	    ((intel_hdmi_uses_gmp_hdr(old_crtc_state) || intel_hdmi_uses_gmp_hdr(new_crtc_state)) &&
+	     memcmp(&old_crtc_state->infoframes.drm, &new_crtc_state->infoframes.drm,
+		    sizeof(new_crtc_state->infoframes.drm)))) {
+		new_crtc_state->uapi.mode_changed = true;
+		new_crtc_state->update_lrr = false;
+		new_crtc_state->update_m_n = false;
+		intel_crtc_flag_modeset(new_crtc_state);
+		return;
+	}
 
 	/* only allow LRR when the timings stay within the VRR range */
 	if (old_crtc_state->vrr.in_range != new_crtc_state->vrr.in_range)
@@ -6558,6 +6662,8 @@ int intel_atomic_check(struct drm_device *dev,
 	if (!intel_display_driver_check_access(display))
 		return -ENODEV;
 
+	state->hdr10plus_primary_mask = drm_atomic_hdr10plus_frame_mask(_state);
+
 	for_each_oldnew_intel_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state) {
 		/*
 		 * crtc's state no longer considered to be inherited
@@ -6999,6 +7105,7 @@ static void intel_update_crtc(struct intel_atomic_state *state,
 		commit_pipe_pre_planes(state, crtc);
 
 		intel_crtc_planes_update_arm(NULL, state, crtc);
+		intel_hdmi_hdr10plus_update(state, crtc);
 
 		commit_pipe_post_planes(state, crtc);
 
@@ -7438,6 +7545,14 @@ static void intel_atomic_dsb_prepare(struct intel_atomic_state *state,
 
 	if (state->base.legacy_cursor_update)
 		return;
+	/* Vendor packet writes must share the CPU plane commit's vblank window. */
+	if (intel_hdmi_hdr10plus_present(new_crtc_state) ||
+	    intel_hdmi_hdr10plus_present(intel_atomic_get_old_crtc_state(state, crtc))) {
+		new_crtc_state->use_flipq = false;
+		new_crtc_state->use_dsb = false;
+		intel_color_prepare_commit(state, crtc);
+		return;
+	}
 
 	/* FIXME deal with everything */
 	new_crtc_state->use_flipq =
@@ -7803,7 +7918,16 @@ static void intel_atomic_commit_tail(struct intel_atomic_state *state)
 	intel_set_cdclk_post_plane_update(state);
 	intel_pmdemand_post_plane_update(state);
 
-	drm_atomic_helper_commit_hw_done(&state->base);
+	/* Capture pipe identities before hw_done publishes the new states. */
+	{
+		u8 hpd_pipes = 0;
+
+		for_each_new_intel_crtc_in_state(state, crtc, new_crtc_state)
+			if (new_crtc_state->uapi.commit)
+				hpd_pipes |= BIT(crtc->pipe);
+		drm_atomic_helper_commit_hw_done(&state->base);
+		intel_hpd_hdmi_commit_done(display, hpd_pipes);
+	}
 	intel_atomic_global_state_commit_done(state);
 
 	if (state->modeset) {

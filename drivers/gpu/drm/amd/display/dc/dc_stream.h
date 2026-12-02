@@ -208,12 +208,17 @@ struct dc_stream_state {
 	 */
 	struct link_encoder *link_enc;
 	struct dc_stream_debug_options debug;
+	/* RGB8 carries packed video/metadata, not color-managed RGB content. */
+	bool dv_standard; /* Byte-preserving HDMI pipeline, including low latency. */
+	bool dv_low_latency;
+	bool dv_native_lldv;
 	struct dc_panel_patch sink_patches;
 	struct dc_crtc_timing timing;
 	struct dc_crtc_timing_adjust adjust;
 	struct dc_info_packet vrr_infopacket;
 	struct dc_info_packet vsc_infopacket;
 	struct dc_info_packet vsp_infopacket;
+	struct dc_info_packet cb1_mode_vsp_infopacket;
 	struct dc_info_packet hfvsif_infopacket;
 	struct dc_info_packet vtem_infopacket;
 	struct dc_info_packet adaptive_sync_infopacket;

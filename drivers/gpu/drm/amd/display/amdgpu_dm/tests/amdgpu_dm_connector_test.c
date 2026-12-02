@@ -625,6 +625,12 @@ static void dm_test_output_color_space_default_rgb_auto_hdmi_cta(struct kunit *t
 	KUNIT_EXPECT_EQ(test, (int)amdgpu_dm_get_output_color_space(&timing, &state,
 								    SIGNAL_TYPE_HDMI_TYPE_A),
 			(int)COLOR_SPACE_SRGB_LIMITED);
+
+	timing.vic = 0;
+	timing.hdmi_vic = 1;
+	KUNIT_EXPECT_EQ(test, (int)amdgpu_dm_get_output_color_space(&timing, &state,
+								    SIGNAL_TYPE_HDMI_TYPE_A),
+			(int)COLOR_SPACE_SRGB_LIMITED);
 }
 
 /**

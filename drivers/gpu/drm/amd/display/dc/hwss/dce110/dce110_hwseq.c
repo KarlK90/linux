@@ -43,6 +43,7 @@
 #include "mem_input.h"
 #include "opp.h"
 #include "ipp.h"
+#include "dce/dce_ipp.h"
 #include "transform.h"
 #include "stream_encoder.h"
 #include "link_encoder.h"
@@ -297,6 +298,8 @@ dce110_set_input_transfer_func(struct set_input_transfer_func_params *params)
 	tf = &plane_state->in_transfer_func;
 
 	dce110_prescale_params(&prescale_params, plane_state);
+	if (params->stream->dv_standard && !params->stream->dv_native_lldv)
+		prescale_params.mode = IPP_PRESCALE_MODE_BYPASS_LUT;
 	ipp->funcs->ipp_program_prescale(ipp, &prescale_params);
 
 	if (!plane_state->gamma_correction.is_identity &&
@@ -1629,6 +1632,22 @@ static void program_scaler(const struct dc *dc,
 		&pipe_ctx->plane_res.scl_data);
 }
 
+static void dce110_program_stream_expansion(struct output_pixel_processor *opp,
+					   const struct dc_stream_state *stream)
+{
+	/* Native 4:2:2 keeps its low bits clear, and Polaris tunnel bytes
+	 * must not be expanded. Undefined depth disables FMT expansion.
+	 */
+	enum dc_color_depth depth = stream->timing.display_color_depth;
+
+	if ((stream->dv_native_lldv && stream->timing.pixel_encoding == PIXEL_ENCODING_YCBCR422) ||
+	    (stream->dv_standard && !stream->dv_native_lldv &&
+	     stream->ctx->dce_version == DCE_VERSION_11_2))
+		depth = COLOR_DEPTH_UNDEFINED;
+	opp->funcs->opp_set_dyn_expansion(opp, COLOR_SPACE_YCBCR601, depth,
+					  stream->signal);
+}
+
 static enum dc_status dce110_enable_stream_timing(
 		struct pipe_ctx *pipe_ctx,
 		struct dc_state *context,
@@ -1744,18 +1763,10 @@ enum dc_status dce110_apply_single_controller_ctx_to_hw(
 		&stream->bit_depth_params,
 		&stream->clamping);
 
-	pipe_ctx->stream_res.opp->funcs->opp_set_dyn_expansion(
-			pipe_ctx->stream_res.opp,
-			COLOR_SPACE_YCBCR601,
-			stream->timing.display_color_depth,
-			stream->signal);
+	dce110_program_stream_expansion(pipe_ctx->stream_res.opp, stream);
 
 	while (odm_pipe) {
-		odm_pipe->stream_res.opp->funcs->opp_set_dyn_expansion(
-				odm_pipe->stream_res.opp,
-				COLOR_SPACE_YCBCR601,
-				stream->timing.display_color_depth,
-				stream->signal);
+		dce110_program_stream_expansion(odm_pipe->stream_res.opp, stream);
 
 		odm_pipe->stream_res.opp->funcs->opp_program_fmt(
 				odm_pipe->stream_res.opp,
@@ -2649,6 +2660,17 @@ static void dce110_setup_audio_dto(
 	}
 }
 
+static bool dce110_static_hdr_packet_changed(const struct dc_stream_state *old,
+					    const struct dc_stream_state *new)
+{
+	bool old_valid = old->hdr_static_metadata.valid && !old->use_dynamic_meta;
+	bool new_valid = new->hdr_static_metadata.valid && !new->use_dynamic_meta;
+
+	return old_valid != new_valid ||
+	       (new_valid && memcmp(&old->hdr_static_metadata, &new->hdr_static_metadata,
+				    sizeof(new->hdr_static_metadata)));
+}
+
 enum dc_status dce110_apply_ctx_to_hw(
 		struct dc *dc,
 		struct dc_state *context)
@@ -2718,8 +2740,17 @@ enum dc_status dce110_apply_ctx_to_hw(
 			continue;
 		}
 
-		if (pipe_ctx_old->stream && !pipe_need_reprogram(pipe_ctx_old, pipe_ctx))
+		if (pipe_ctx_old->stream && !pipe_need_reprogram(pipe_ctx_old, pipe_ctx)) {
+			/* A reused HDMI backend still needs the new static HDR packet. */
+			if (resource_is_pipe_type(pipe_ctx, OTG_MASTER) &&
+			    !pipe_ctx->stream->dpms_off &&
+			    dc_is_hdmi_signal(pipe_ctx->stream->signal) &&
+			    dce110_static_hdr_packet_changed(pipe_ctx_old->stream, pipe_ctx->stream)) {
+				resource_build_info_frame(pipe_ctx);
+				dc->hwss.update_info_frame(pipe_ctx);
+			}
 			continue;
+		}
 
 		if (pipe_ctx->top_pipe || pipe_ctx->prev_odm_pipe)
 			continue;
@@ -2765,7 +2796,10 @@ static void set_default_colors(struct pipe_ctx *pipe_ctx)
 {
 	struct default_adjustment default_adjust = { 0 };
 
-	default_adjust.force_hw_default = false;
+	/* Select the native sRGB bypass instead of its programmable identity. */
+	default_adjust.force_hw_default = pipe_ctx->stream->dv_standard &&
+		!pipe_ctx->stream->dv_native_lldv &&
+		pipe_ctx->stream->ctx->dce_version == DCE_VERSION_11_2;
 	default_adjust.in_color_space = pipe_ctx->plane_state->color_space;
 	default_adjust.out_color_space = pipe_ctx->stream->output_color_space;
 	default_adjust.csc_adjust_type = GRAPHICS_CSC_ADJUST_TYPE_SW;
@@ -3036,6 +3070,9 @@ static void dce110_init_hw(struct dc *dc)
 
 	bp = dc->ctx->dc_bios;
 	for (i = 0; i < dc->res_pool->pipe_count; i++) {
+		if ((dc->ctx->dce_version == DCE_VERSION_11_22 ||
+		     dc->ctx->dce_version == DCE_VERSION_11_2) && dc->res_pool->ipps[i])
+			dce_ipp_reset_dv(dc->res_pool->ipps[i]);
 		xfm = dc->res_pool->transforms[i];
 		xfm->funcs->transform_reset(xfm);
 
@@ -3194,7 +3231,10 @@ static void dce110_program_front_end_for_pipe(
 				plane_state->rotation);
 
 	/* Moved programming gamma from dc to hwss */
-	if (pipe_ctx->plane_state->update_bits.full_update ||
+	if (dc->ctx->dce_version == DCE_VERSION_11_22 ||
+			(dc->ctx->dce_version == DCE_VERSION_11_2 &&
+			 dc->ctx->asic_id.chip_id == 0x699f) ||
+			pipe_ctx->plane_state->update_bits.full_update ||
 			pipe_ctx->plane_state->update_bits.in_transfer_func_change ||
 			pipe_ctx->plane_state->update_bits.gamma_change)
 		hwss_set_input_transfer_func(dc, pipe_ctx);

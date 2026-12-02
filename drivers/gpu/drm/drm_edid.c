@@ -44,6 +44,7 @@
 
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_hdr10plus.h>
 #include <drm/drm_eld.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_print.h>
@@ -2547,6 +2548,21 @@ const struct edid *drm_edid_raw(const struct drm_edid *drm_edid)
 }
 EXPORT_SYMBOL(drm_edid_raw);
 
+/**
+ * drm_edid_size - Size of the owned EDID buffer, including EEODB extensions.
+ * @drm_edid: drm_edid container
+ *
+ * This is an allocation size, not a validation result. It does not extend the
+ * container's lifetime; drm_edid_raw() may still reject the buffer.
+ *
+ * Return: Owned buffer size, or zero for NULL.
+ */
+size_t drm_edid_size(const struct drm_edid *drm_edid)
+{
+	return drm_edid ? drm_edid->size : 0;
+}
+EXPORT_SYMBOL(drm_edid_size);
+
 /* Allocate struct drm_edid container *without* duplicating the edid data */
 static const struct drm_edid *_drm_edid_alloc(const void *edid, size_t size)
 {
@@ -4738,6 +4754,10 @@ struct stereo_mandatory_mode {
 static const struct stereo_mandatory_mode stereo_mandatory_modes[] = {
 	{ 1920, 1080, 24, DRM_MODE_FLAG_3D_TOP_AND_BOTTOM },
 	{ 1920, 1080, 24, DRM_MODE_FLAG_3D_FRAME_PACKING },
+	/* not mandatory, but common on projectors (JVC): half side-by-side at 1080p */
+	{ 1920, 1080, 24, DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF },
+	{ 1920, 1080, 50, DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF },
+	{ 1920, 1080, 60, DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF },
 	{ 1920, 1080, 50,
 	  DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF },
 	{ 1920, 1080, 60,
@@ -6654,6 +6674,12 @@ static void drm_parse_cea_ext(struct drm_connector *connector,
 	cea_db_iter_for_each(db, &iter) {
 		/* FIXME: convert parsers to use struct cea_db */
 		const u8 *data = (const u8 *)db;
+		int hdr10plus = drm_hdr10plus_vsvdb_version(data, 1 + cea_db_payload_len(db));
+
+		if (hdr10plus >= 0) {
+			info->hdr10plus_supported = true;
+			info->hdr10plus_version = hdr10plus;
+		}
 
 		if (cea_db_is_hdmi_vsdb(db))
 			drm_parse_hdmi_vsdb_video(connector, data);
@@ -6837,6 +6863,8 @@ static void drm_reset_display_info(struct drm_connector *connector)
 	info->rgb_quant_range_selectable = false;
 	memset(&info->hdmi, 0, sizeof(info->hdmi));
 	memset(&info->hdr_sink_metadata, 0, sizeof(info->hdr_sink_metadata));
+	info->hdr10plus_supported = false;
+	info->hdr10plus_version = 0;
 
 	info->edid_hdmi_rgb444_dc_modes = 0;
 	info->edid_hdmi_ycbcr444_dc_modes = 0;
@@ -7539,7 +7567,14 @@ static u8 drm_mode_cea_vic(const struct drm_connector *connector,
  * If the sink lists the VIC in CTA VDB, assume it's fine, regardless of HDMI
  * version.
  */
-static u8 vic_for_avi_infoframe(const struct drm_connector *connector, u8 vic)
+/**
+ * drm_hdmi_avi_infoframe_vic - Apply the sink's native AVI VIC policy.
+ * @connector: connector with published display information
+ * @vic: matching CTA VIC
+ *
+ * Return: VIC admissible in AVI, or zero when it cannot be signalled there.
+ */
+u8 drm_hdmi_avi_infoframe_vic(const struct drm_connector *connector, u8 vic)
 {
 	if (!is_hdmi2_sink(connector) && vic > 64 &&
 	    !cta_vdb_has_vic(connector, vic))
@@ -7547,6 +7582,7 @@ static u8 vic_for_avi_infoframe(const struct drm_connector *connector, u8 vic)
 
 	return vic;
 }
+EXPORT_SYMBOL(drm_hdmi_avi_infoframe_vic);
 
 /**
  * drm_hdmi_avi_infoframe_from_display_mode() - fill an HDMI AVI infoframe with
@@ -7617,7 +7653,7 @@ drm_hdmi_avi_infoframe_from_display_mode(struct hdmi_avi_infoframe *frame,
 		picture_aspect = HDMI_PICTURE_ASPECT_NONE;
 	}
 
-	frame->video_code = vic_for_avi_infoframe(connector, vic);
+	frame->video_code = drm_hdmi_avi_infoframe_vic(connector, vic);
 	frame->picture_aspect = picture_aspect;
 	frame->active_aspect = HDMI_ACTIVE_ASPECT_PICTURE;
 	frame->scan_mode = HDMI_SCAN_MODE_UNDERSCAN;

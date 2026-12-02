@@ -1576,6 +1576,19 @@ enum upsp_mode resource_is_upsp_required(enum surface_pixel_format format,
 	return UPSP_BYPASS;
 }
 
+static enum lb_pixel_depth resource_get_lb_depth(
+		const struct dc_plane_state *plane_state,
+		const struct dc_stream_state *stream)
+{
+	/* RGB8 tunnel bytes must not pass through DCE's 10-bit normalization. */
+	if (stream->dv_standard && !stream->dv_native_lldv &&
+	    (plane_state->ctx->dce_version == DCE_VERSION_11_22 ||
+	     plane_state->ctx->dce_version == DCE_VERSION_11_2))
+		return LB_PIXEL_DEPTH_24BPP;
+	return plane_state->ctx->dce_version > DCE_VERSION_MAX ?
+		LB_PIXEL_DEPTH_36BPP : LB_PIXEL_DEPTH_30BPP;
+}
+
 bool resource_build_scaling_params(struct pipe_ctx *pipe_ctx)
 {
 	const struct dc_plane_state *plane_state = pipe_ctx->plane_state;
@@ -1615,10 +1628,8 @@ bool resource_build_scaling_params(struct pipe_ctx *pipe_ctx)
 		struct spl_in *spl_in = &pipe_ctx->plane_res.spl_in;
 		struct spl_out *spl_out = &pipe_ctx->plane_res.spl_out;
 
-		if (plane_state->ctx->dce_version > DCE_VERSION_MAX)
-			pipe_ctx->plane_res.scl_data.lb_params.depth = LB_PIXEL_DEPTH_36BPP;
-		else
-			pipe_ctx->plane_res.scl_data.lb_params.depth = LB_PIXEL_DEPTH_30BPP;
+		pipe_ctx->plane_res.scl_data.lb_params.depth =
+			resource_get_lb_depth(plane_state, pipe_ctx->stream);
 
 		pipe_ctx->plane_res.scl_data.lb_params.alpha_en = plane_state->per_pixel_alpha;
 		pipe_ctx->plane_res.scl_data.upsp = resource_is_upsp_required(plane_state->format, plane_state->scaling_linearity);
@@ -1658,10 +1669,8 @@ bool resource_build_scaling_params(struct pipe_ctx *pipe_ctx)
 	 * neither do DCE-8 at 4k resolution, or DCE-11.2 (broken identify pixel
 	 * passthrough). Therefore only use 36 bpp on DCN where it is actually needed.
 	 */
-	if (plane_state->ctx->dce_version > DCE_VERSION_MAX)
-		pipe_ctx->plane_res.scl_data.lb_params.depth = LB_PIXEL_DEPTH_36BPP;
-	else
-		pipe_ctx->plane_res.scl_data.lb_params.depth = LB_PIXEL_DEPTH_30BPP;
+	pipe_ctx->plane_res.scl_data.lb_params.depth =
+		resource_get_lb_depth(plane_state, pipe_ctx->stream);
 
 	pipe_ctx->plane_res.scl_data.lb_params.alpha_en = plane_state->per_pixel_alpha;
 
@@ -3885,6 +3894,18 @@ bool dc_is_timing_changed(struct dc_stream_state *cur_stream,
 		       struct dc_stream_state *new_stream)
 {
 	if (cur_stream == NULL)
+		return true;
+
+	/* Entry and exit must reprogram HDMI packets and the color pipeline. */
+	if (cur_stream->dv_standard != new_stream->dv_standard ||
+	    cur_stream->dv_low_latency != new_stream->dv_low_latency ||
+	    cur_stream->dv_native_lldv != new_stream->dv_native_lldv)
+		return true;
+
+	if (cur_stream->vsp_infopacket.valid != new_stream->vsp_infopacket.valid ||
+	    (cur_stream->vsp_infopacket.valid &&
+	     memcmp(&cur_stream->vsp_infopacket, &new_stream->vsp_infopacket,
+		    sizeof(cur_stream->vsp_infopacket))))
 		return true;
 
 	/* If output color space is changed, need to reprogram info frames */

@@ -40,6 +40,9 @@
 #include "amdgpu.h"
 #include "amdgpu_display.h"
 #include "amdgpu_dm.h"
+#include "amdgpu_dm_dv.h"
+#include <drm/drm_dvbridge.h>
+#include <drm/drm_hdr10plus.h>
 #include "amdgpu_dm_connector.h"
 #include "amdgpu_dm_plane.h"
 #include "amdgpu_dm_crtc.h"
@@ -748,7 +751,7 @@ static bool rgb_output_is_limited_range(const struct dc_crtc_timing *dc_crtc_tim
 	default:
 		return dc_is_hdmi_signal(signal) &&
 		       connector_state->connector->display_info.is_hdmi &&
-		       dc_crtc_timing->vic > 1;
+		       (dc_crtc_timing->vic > 1 || dc_crtc_timing->hdmi_vic);
 	}
 }
 
@@ -874,6 +877,38 @@ STATIC_IFN_KUNIT bool adjust_colour_depth_from_display_info(
 }
 EXPORT_IF_KUNIT(adjust_colour_depth_from_display_info);
 
+/* The 4:2:2 word clock on a native TMDS link does not scale with bpc. */
+static bool amdgpu_dm_hdr10_tmds(const struct drm_connector_state *state,
+                                enum signal_type signal)
+{
+	return signal == SIGNAL_TYPE_HDMI_TYPE_A && state &&
+		(to_dm_connector_state(state)->hdr10_deep_color || state->hdr10plus_metadata) &&
+		!amdgpu_dm_hdr10_validate(to_dm_connector_state(state));
+}
+
+static bool amdgpu_dm_hdr10_encoding_depth(const struct drm_display_info *info,
+                                         enum dc_pixel_encoding encoding, u8 bpc)
+{
+	switch (encoding) {
+	case PIXEL_ENCODING_RGB:
+		return info->edid_hdmi_rgb444_dc_modes &
+		       (bpc == 10 ? DRM_EDID_HDMI_DC_30 :
+		        bpc == 12 ? DRM_EDID_HDMI_DC_36 : DRM_EDID_HDMI_DC_48);
+	case PIXEL_ENCODING_YCBCR444:
+		return info->edid_hdmi_ycbcr444_dc_modes &
+		       (bpc == 10 ? DRM_EDID_HDMI_DC_30 :
+		        bpc == 12 ? DRM_EDID_HDMI_DC_36 : DRM_EDID_HDMI_DC_48);
+	case PIXEL_ENCODING_YCBCR422:
+		return bpc == 10 && info->max_tmds_clock > 0;
+	case PIXEL_ENCODING_YCBCR420:
+		return info->hdmi.y420_dc_modes &
+		       (bpc == 10 ? DRM_EDID_YCBCR420_DC_30 :
+		        bpc == 12 ? DRM_EDID_YCBCR420_DC_36 : DRM_EDID_YCBCR420_DC_48);
+	default:
+		return false;
+	}
+}
+
 STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
 	struct dc_stream_state *stream,
 	const struct drm_display_mode *mode_in,
@@ -890,6 +925,12 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
 	struct hdmi_vendor_infoframe hv_frame;
 	struct hdmi_avi_infoframe avi_frame;
 	ssize_t err;
+	const bool deep_tmds = stream->link &&
+		stream->link->connector_signal == SIGNAL_TYPE_HDMI_TYPE_A &&
+		amdgpu_dm_hdr10_tmds(connector_state, stream->signal);
+	const bool deep_sdr = connector_state &&
+		to_dm_connector_state(connector_state)->sdr_bt2020_deep_color;
+	const bool deep_color = deep_tmds || deep_sdr;
 
 	if (connector->connector_type != DRM_MODE_CONNECTOR_WRITEBACK)
 		aconnector = to_amdgpu_dm_connector(connector);
@@ -910,7 +951,29 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
 	 */
 	timing_out->pixel_encoding = requested_encoding;
 
-	timing_out->timing_3d_format = TIMING_3D_FORMAT_NONE;
+	switch (mode_in->flags & DRM_MODE_FLAG_3D_MASK) {
+	/* SBS/TAB: the application packs both eyes into a 2D frame, so the
+	 * display core scans out plain 2D; only the VSIF says 3D (see
+	 * create_stream_for_sink). Any DC stereo format here makes the hardware
+	 * treat the plane as two views and paint the whole frame into each. */
+	case DRM_MODE_FLAG_3D_TOP_AND_BOTTOM:
+	case DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF:
+	case DRM_MODE_FLAG_3D_SIDE_BY_SIDE_FULL:
+		timing_out->timing_3d_format = TIMING_3D_FORMAT_NONE;
+		stream->view_format = VIEW_3D_FORMAT_NONE;
+		break;
+	/* Frame packing likewise: the doubled 2205-line frame is already laid
+	 * out by the application (eye, 45-line gap, eye), so scan it out as 2D
+	 * too; DC's stereo programming would re-pack it. */
+	case DRM_MODE_FLAG_3D_FRAME_PACKING:
+		timing_out->timing_3d_format = TIMING_3D_FORMAT_NONE;
+		stream->view_format = VIEW_3D_FORMAT_NONE;
+		break;
+	default:
+		timing_out->timing_3d_format = TIMING_3D_FORMAT_NONE;
+		stream->view_format = VIEW_3D_FORMAT_NONE;
+		break;
+	}
 	timing_out->display_color_depth = amdgpu_dm_convert_color_depth_from_display_info(
 		connector,
 		(timing_out->pixel_encoding == PIXEL_ENCODING_YCBCR420),
@@ -982,8 +1045,22 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
 	 * candidate, so silently switching to it would hide an enumeration
 	 * bug and produce a stream the caller never asked to validate.
 	 */
-	if (is_hdmi_ep)
+	if (deep_color && stream->signal == SIGNAL_TYPE_HDMI_TYPE_A &&
+	    requested_encoding == PIXEL_ENCODING_YCBCR422) {
+		timing_out->display_color_depth =
+			requested_bpc == 10 && info->max_tmds_clock > 0 &&
+			timing_out->pix_clk_100hz <= (unsigned int)info->max_tmds_clock * 10 ?
+			COLOR_DEPTH_101010 : COLOR_DEPTH_888;
+	} else if (deep_color) {
+		/* The iterator already selected a depth advertised for this encoding. */
+		timing_out->display_color_depth = requested_bpc == 16 ? COLOR_DEPTH_161616 :
+			requested_bpc == 12 ? COLOR_DEPTH_121212 : COLOR_DEPTH_101010;
+		if (stream->signal != SIGNAL_TYPE_HDMI_FRL &&
+		    !adjust_colour_depth_from_display_info(timing_out, info))
+			timing_out->display_color_depth = COLOR_DEPTH_888;
+	} else if (is_hdmi_ep) {
 		adjust_colour_depth_from_display_info(timing_out, info);
+	}
 
 	stream->output_color_space = amdgpu_dm_get_output_color_space(timing_out, connector_state,
 								      stream->signal);
@@ -1017,6 +1094,9 @@ decide_crtc_timing_for_drm_display_mode(struct drm_display_mode *drm_mode,
 					const struct drm_display_mode *native_mode,
 					bool scale_enabled)
 {
+	/* DRM has already expanded this timing for both eyes. */
+	if ((drm_mode->flags & DRM_MODE_FLAG_3D_MASK) == DRM_MODE_FLAG_3D_FRAME_PACKING)
+		return;
 	/* Inserted modes copy the native sync; a sink mode with equal totals may not */
 	if (scale_enabled || (
 	    native_mode->clock == drm_mode->clock &&
@@ -1146,8 +1226,10 @@ bool amdgpu_dm_is_freesync_video_mode(const struct drm_display_mode *mode,
 	struct drm_display_mode *high_mode;
 	int timing_diff;
 
+	if (!mode || (mode->flags & DRM_MODE_FLAG_3D_MASK))
+		return false;
 	high_mode = amdgpu_dm_get_highest_refresh_rate_mode(aconnector, false);
-	if (!high_mode || !mode)
+	if (!high_mode)
 		return false;
 
 	timing_diff = high_mode->vtotal - mode->vtotal;
@@ -1414,9 +1496,12 @@ void amdgpu_dm_update_stream_scaling_settings(struct drm_device *dev,
 	if (!mode)
 		return;
 
-	/* Full screen scaling by default */
-	src.width = mode->hdisplay;
-	src.height = mode->vdisplay;
+	/* Full screen scaling by default. A frame-packed 3D mode scans out the
+	 * doubled timing (two eyes plus the active space), so take the CRTC
+	 * height, not the per-eye vdisplay: with 1080 here against a 2205-line
+	 * destination the aspect fit keeps 1080 lines and centres them, showing
+	 * the first eye across both eye windows and none of the second. */
+	drm_mode_get_hv_timing(mode, &src.width, &src.height);
 	dst.width = stream->timing.h_addressable;
 	dst.height = stream->timing.v_addressable;
 
@@ -1457,6 +1542,76 @@ void amdgpu_dm_update_stream_scaling_settings(struct drm_device *dev,
 }
 EXPORT_IF_KUNIT(amdgpu_dm_update_stream_scaling_settings);
 
+int amdgpu_dm_fill_hdr10plus_info_packet(const struct drm_property_blob *blob,
+				     struct dc_info_packet *out)
+{
+	const u8 *packet = blob->data;
+	struct dc_info_packet result = {0};
+
+	if (!drm_hdr10plus_infoframe_valid(packet, blob->length))
+		return -EINVAL;
+	result.hb0 = packet[0];
+	result.hb1 = packet[1];
+	result.hb2 = packet[2];
+	memcpy(result.sb, packet + 3, 28);
+	result.valid = true;
+	*out = result;
+	return 0;
+}
+
+static int fill_hdr10plus_stream_packet(const struct drm_property_blob *blob,
+		struct dc_stream_state *stream, const struct drm_display_mode *mode)
+{
+	if (stream->timing.hdmi_vic) {
+		u8 vic = drm_match_cea_mode(mode);
+
+		if (!vic)
+			return -EINVAL;
+		/* HDR10+ owns the vendor packet; carry this timing in native AVI. */
+		stream->timing.vic = vic;
+		stream->timing.hdmi_vic = 0;
+	}
+	return amdgpu_dm_fill_hdr10plus_info_packet(blob, &stream->vsp_infopacket);
+}
+
+static void amdgpu_dm_build_hdmi_vsif(const struct drm_connector *connector,
+				    const struct drm_display_mode *mode,
+				    struct dc_info_packet *out)
+{
+	struct hdmi_vendor_infoframe frame;
+	u8 buffer[HDMI_INFOFRAME_SIZE(VENDOR)];
+	ssize_t length;
+
+	memset(out, 0, sizeof(*out));
+	if (drm_hdmi_vendor_infoframe_from_display_mode(&frame, connector, mode))
+		return;
+	length = hdmi_vendor_infoframe_pack(&frame, buffer, sizeof(buffer));
+	if (length < 0)
+		return;
+	out->hb0 = buffer[0];
+	out->hb1 = buffer[1];
+	out->hb2 = buffer[2];
+	memcpy(out->sb, buffer + 3, length - 3);
+	out->valid = true;
+}
+
+static bool amdgpu_dm_stereo_mode_supported(const struct drm_connector *connector,
+					 const struct drm_display_mode *mode)
+{
+	u32 layout = mode->flags & DRM_MODE_FLAG_3D_MASK;
+
+	if (!layout)
+		return true;
+	if (connector->connector_type != DRM_MODE_CONNECTOR_HDMIA ||
+	    !connector->display_info.is_hdmi || !connector->display_info.has_hdmi_infoframe ||
+	    (mode->flags & DRM_MODE_FLAG_INTERLACE))
+		return false;
+
+	return layout == DRM_MODE_FLAG_3D_FRAME_PACKING ||
+	       layout == DRM_MODE_FLAG_3D_TOP_AND_BOTTOM ||
+	       layout == DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF;
+}
+
 STATIC_IFN_KUNIT struct dc_stream_state *
 create_stream_for_sink(struct drm_connector *connector,
 		       const struct drm_display_mode *drm_mode,
@@ -1486,7 +1641,17 @@ create_stream_for_sink(struct drm_connector *connector,
 	struct dc_link *link = NULL;
 	struct dc_sink *sink = NULL;
 
+	if (amdgpu_dm_hdr10_validate(dm_state))
+		return NULL;
+	if (!amdgpu_dm_stereo_mode_supported(connector, drm_mode))
+		return NULL;
+	/* Dolby Vision and stereoscopic HDMI use different VSIF payloads. */
+	if (amdgpu_dm_dv_transport(dm_state) && (drm_mode->flags & DRM_MODE_FLAG_3D_MASK))
+		return NULL;
+
 	drm_mode_init(&mode, drm_mode);
+	if ((mode.flags & DRM_MODE_FLAG_3D_MASK) == DRM_MODE_FLAG_3D_FRAME_PACKING)
+		drm_mode_set_crtcinfo(&mode, CRTC_STEREO_DOUBLE);
 	memset(&saved_mode, 0, sizeof(saved_mode));
 
 	if (connector->connector_type != DRM_MODE_CONNECTOR_WRITEBACK) {
@@ -1566,7 +1731,9 @@ create_stream_for_sink(struct drm_connector *connector,
 	}
 
 	if (recalculate_timing)
-		drm_mode_set_crtcinfo(&saved_mode, 0);
+		drm_mode_set_crtcinfo(&saved_mode,
+				      (saved_mode.flags & DRM_MODE_FLAG_3D_FRAME_PACKING) ?
+				      CRTC_STEREO_DOUBLE : 0);
 
 	/*
 	 * If scaling is enabled and refresh rate didn't change
@@ -1610,8 +1777,39 @@ create_stream_for_sink(struct drm_connector *connector,
 	update_stream_signal(stream, sink);
 
 	if (stream->signal == SIGNAL_TYPE_HDMI_TYPE_A ||
-	    stream->signal == SIGNAL_TYPE_HDMI_FRL)
-		mod_build_hf_vsif_infopacket(stream, &stream->vsp_infopacket, false, false);
+	    stream->signal == SIGNAL_TYPE_HDMI_FRL) {
+		/* Side-by-side and top-and-bottom are packed by the application
+		 * into an ordinary 2D frame: the display core scans it out as 2D
+		 * and only the vendor infoframe tells the sink about the layout. */
+		enum dc_timing_3d_format saved_3d = stream->timing.timing_3d_format;
+		enum view_3d_format saved_view = stream->view_format;
+
+		switch (mode.flags & DRM_MODE_FLAG_3D_MASK) {
+		case DRM_MODE_FLAG_3D_TOP_AND_BOTTOM:
+			stream->timing.timing_3d_format = TIMING_3D_FORMAT_TB_SW_PACKED;
+			stream->view_format = VIEW_3D_FORMAT_TOP_AND_BOTTOM;
+			break;
+		case DRM_MODE_FLAG_3D_SIDE_BY_SIDE_HALF:
+			stream->timing.timing_3d_format = TIMING_3D_FORMAT_SBS_SW_PACKED;
+			stream->view_format = VIEW_3D_FORMAT_SIDE_BY_SIDE;
+			break;
+		case DRM_MODE_FLAG_3D_FRAME_PACKING:
+			stream->timing.timing_3d_format = TIMING_3D_FORMAT_SW_FRAME_PACKING;
+			stream->view_format = VIEW_3D_FORMAT_FRAME_SEQUENTIAL;
+			break;
+		default:
+			break;
+		}
+		if (mode.flags & DRM_MODE_FLAG_3D_MASK) {
+			memset(&stream->vsp_infopacket, 0, sizeof(stream->vsp_infopacket));
+			mod_build_hf_vsif_infopacket(stream, &stream->vsp_infopacket, false, false);
+		} else {
+			amdgpu_dm_build_hdmi_vsif(connector, &mode, &stream->vsp_infopacket);
+		}
+		stream->cb1_mode_vsp_infopacket = stream->vsp_infopacket;
+		stream->timing.timing_3d_format = saved_3d;
+		stream->view_format = saved_view;
+	}
 
 	if (stream->signal == SIGNAL_TYPE_DISPLAY_PORT ||
 	    stream->signal == SIGNAL_TYPE_DISPLAY_PORT_MST ||
@@ -1637,6 +1835,23 @@ create_stream_for_sink(struct drm_connector *connector,
 		mod_build_vsc_infopacket(stream, &stream->vsc_infopacket, stream->output_color_space, tf);
 		aconnector->sr_skip_count = AMDGPU_DM_PSR_ENTRY_DELAY;
 
+	}
+	if (amdgpu_dm_dv_transport(dm_state)) {
+		int dv_ret = amdgpu_dm_dv_configure_stream(stream, dm_state, drm_mode);
+
+		if (dv_ret) {
+			drm_err_ratelimited(connector->dev,
+				"DVBridge AMD stream rejected: error=%d mode=%dx%d@%d\n",
+				dv_ret, drm_mode->hdisplay, drm_mode->vdisplay,
+				drm_mode_vrefresh(drm_mode));
+			dc_stream_release(stream);
+			stream = NULL;
+		}
+	}
+	if (stream && dm_state->base.hdr10plus_metadata &&
+	    fill_hdr10plus_stream_packet(dm_state->base.hdr10plus_metadata, stream, drm_mode)) {
+		dc_stream_release(stream);
+		stream = NULL;
 	}
 finish:
 	dc_sink_release(sink);
@@ -1811,6 +2026,39 @@ int amdgpu_dm_connector_atomic_set_property(struct drm_connector *connector,
 
 	int ret = -EINVAL;
 
+	if (to_amdgpu_dm_connector(connector)->hdr10_deep_color_property &&
+	    property == to_amdgpu_dm_connector(connector)->hdr10_deep_color_property) {
+		if (val > 1)
+			return -EINVAL;
+		dm_new_state->hdr10_deep_color = val;
+		return 0;
+	}
+
+	if (to_amdgpu_dm_connector(connector)->sdr_bt2020_deep_color_property &&
+	    property == to_amdgpu_dm_connector(connector)->sdr_bt2020_deep_color_property) {
+		if (val > 1)
+			return -EINVAL;
+		dm_new_state->sdr_bt2020_deep_color = val;
+		return 0;
+	}
+
+	if (property == to_amdgpu_dm_connector(connector)->dv_standard_property) {
+		if (val > 1)
+			return -EINVAL;
+		dm_new_state->dv_standard = val;
+		return 0;
+	}
+
+	if (property == to_amdgpu_dm_connector(connector)->lldv_native_formats_property)
+		return -EINVAL;
+
+	if (property == to_amdgpu_dm_connector(connector)->lldv_format_property) {
+		if (val != 0 && val != 1 && val != AMDGPU_LLDV_RGB10_LAB && val != AMDGPU_LLDV_444_10)
+			return -EINVAL;
+		dm_new_state->lldv_format = val;
+		return 0;
+	}
+
 	if (property == dev->mode_config.scaling_mode_property) {
 		enum amdgpu_rmx_type rmx_type;
 
@@ -1874,6 +2122,33 @@ int amdgpu_dm_connector_atomic_get_property(struct drm_connector *connector,
 	struct dm_connector_state *dm_state =
 		to_dm_connector_state(state);
 	int ret = -EINVAL;
+
+	if (to_amdgpu_dm_connector(connector)->hdr10_deep_color_property &&
+	    property == to_amdgpu_dm_connector(connector)->hdr10_deep_color_property) {
+		*val = dm_state->hdr10_deep_color;
+		return 0;
+	}
+
+	if (to_amdgpu_dm_connector(connector)->sdr_bt2020_deep_color_property &&
+	    property == to_amdgpu_dm_connector(connector)->sdr_bt2020_deep_color_property) {
+		*val = dm_state->sdr_bt2020_deep_color;
+		return 0;
+	}
+
+	if (property == to_amdgpu_dm_connector(connector)->dv_standard_property) {
+		*val = dm_state->dv_standard;
+		return 0;
+	}
+
+	if (property == to_amdgpu_dm_connector(connector)->lldv_native_formats_property) {
+		*val = amdgpu_dm_lldv_native_formats(connector);
+		return 0;
+	}
+
+	if (property == to_amdgpu_dm_connector(connector)->lldv_format_property) {
+		*val = dm_state->lldv_format;
+		return 0;
+	}
 
 	if (property == dev->mode_config.scaling_mode_property) {
 		switch (dm_state->scaling) {
@@ -2248,7 +2523,7 @@ EXPORT_IF_KUNIT(dm_validate_stream_and_context);
 
 static enum dc_status
 dm_validate_stream_color_format(const struct drm_connector_state *drm_state,
-				const struct dc_stream_state *stream)
+				enum dc_pixel_encoding candidate)
 {
 	enum dc_pixel_encoding encoding;
 
@@ -2274,7 +2549,7 @@ dm_validate_stream_color_format(const struct drm_connector_state *drm_state,
 		break;
 	}
 
-	return encoding == stream->timing.pixel_encoding ?
+	return encoding == candidate ?
 		DC_OK : DC_UNSUPPORTED_VALUE;
 }
 
@@ -2305,13 +2580,13 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
 	int requested_bpc = drm_state ? drm_state->max_requested_bpc : 8;
 	enum dc_status dc_result = DC_OK;
 	enum signal_type signal = SIGNAL_TYPE_NONE;
-	bool want_420, want_422, is_dp_or_hdmi;
+	bool want_420, want_422, is_dp_or_hdmi, deep_tmds;
 	u32 encoding_mask = 0;
 	u32 bpc_mask = 0;
 	bool is_hdmi_ep = false;
 	unsigned int i, j;
 
-	if (!dm_state)
+	if (!dm_state || amdgpu_dm_sdr_bt2020_validate(dm_state))
 		return NULL;
 
 	if (connector->connector_type != DRM_MODE_CONNECTOR_WRITEBACK)
@@ -2333,6 +2608,12 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
 	}
 
 	signal = aconnector->dc_link->connector_signal;
+	/* SDR and HDR use the same encoding-specific CTA deep-color capabilities. */
+	deep_tmds = amdgpu_dm_hdr10_tmds(drm_state, signal) ||
+		dm_state->sdr_bt2020_deep_color;
+	if (deep_tmds && drm_mode_is_420_only(info, drm_mode) && drm_state->color_format &&
+	    drm_state->color_format != DRM_CONNECTOR_COLOR_FORMAT_YCBCR420)
+		return NULL;
 
 	/*
 	 * Determine whether this is a native HDMI sink or a DP->HDMI dongle.
@@ -2419,7 +2700,8 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
 		if (bpc == 6 && is_hdmi_ep)
 			continue;
 
-		if (info->bpc && bpc > info->bpc)
+		/* The HDMI deep-color request uses the selected encoding's EDID bits. */
+		if (deep_tmds ? bpc < 10 : info->bpc && bpc > info->bpc)
 			continue;
 
 		bpc_mask |= BIT(bpc);
@@ -2446,7 +2728,8 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
 		for (j = 0; j < ARRAY_SIZE(bpc_order); j++) {
 			u8 bpc = bpc_order[j];
 
-			if (!(bpc_mask & BIT(bpc)))
+			if (!(bpc_mask & BIT(bpc)) ||
+			    (deep_tmds && !amdgpu_dm_hdr10_encoding_depth(info, enc, bpc)))
 				continue;
 
 			drm_dbg_kms(connector->dev,
@@ -2462,6 +2745,12 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
 				return NULL;
 			}
 
+			if (deep_tmds && amdgpu_dm_hdr10_depth(stream->timing.display_color_depth) != bpc) {
+				dc_stream_release(stream);
+				stream = NULL;
+				continue;
+			}
+
 			dc_result = dc_validate_stream(adev->dm.dc, stream);
 
 			if (dc_result == DC_OK &&
@@ -2471,8 +2760,17 @@ amdgpu_dm_create_validate_stream_for_sink(struct drm_connector *connector,
 			if (dc_result == DC_OK)
 				dc_result = dm_validate_stream_and_context(adev->dm.dc, stream);
 
-			if (dc_result == DC_OK)
-				dc_result = dm_validate_stream_color_format(drm_state, stream);
+			if (dc_result == DC_OK) {
+				/* Native LLDV transforms an admitted RGB input into HDMI YCbCr.
+				 * DRM's format property still describes the input to that path.
+				 */
+				dc_result = dm_validate_stream_color_format(drm_state,
+					stream->dv_native_lldv ? enc : stream->timing.pixel_encoding);
+			}
+
+			if (dc_result == DC_OK &&
+			    !amdgpu_dm_sdr_bt2020_stream_valid(dm_state, stream))
+				dc_result = DC_UNSUPPORTED_VALUE;
 
 			if (dc_result == DC_OK)
 				return stream;
@@ -2504,6 +2802,8 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
 	int result = MODE_ERROR;
 	struct dc_sink *dc_sink;
 	struct drm_display_mode *test_mode;
+	struct dm_connector_state probe_state;
+	const struct dm_connector_state *dm_state;
 	/* TODO: Unhardcode stream count */
 	struct dc_stream_state *stream;
 	/* we always have an amdgpu_dm_connector here since we got
@@ -2535,11 +2835,19 @@ enum drm_mode_status amdgpu_dm_connector_mode_valid(struct drm_connector *connec
 	if (!test_mode)
 		goto fail;
 
-	drm_mode_set_crtcinfo(test_mode, 0);
+	drm_mode_set_crtcinfo(test_mode,
+			      (test_mode->flags & DRM_MODE_FLAG_3D_FRAME_PACKING) ?
+			      CRTC_STEREO_DOUBLE : 0);
 
+	/* A session's SDR requirement must not prune the general mode inventory. */
+	dm_state = to_dm_connector_state(connector->state);
+	if (dm_state && dm_state->sdr_bt2020_deep_color) {
+		probe_state = *dm_state;
+		probe_state.sdr_bt2020_deep_color = false;
+		dm_state = &probe_state;
+	}
 	stream = amdgpu_dm_create_validate_stream_for_sink(connector, test_mode,
-						 to_dm_connector_state(connector->state),
-						 NULL);
+						 dm_state, NULL);
 	drm_mode_destroy(connector->dev, test_mode);
 	if (stream) {
 		dc_stream_release(stream);
@@ -2562,10 +2870,26 @@ int amdgpu_dm_fill_hdr_info_packet(const struct drm_connector_state *state,
 
 	memset(out, 0, sizeof(*out));
 
-	if (!state->hdr_output_metadata)
-		return 0;
+	if (!state->hdr_output_metadata) {
+		const struct drm_connector *connector = state->connector;
+		const struct dm_connector_state *dm_state = to_dm_connector_state(state);
+		const struct hdr_static_metadata *sink =
+			&connector->display_info.hdr_sink_metadata.hdmi_type1;
 
-	ret = drm_hdmi_infoframe_set_hdr_metadata(&frame, state);
+		/* Keep the transfer explicit on a wide HDMI signal. */
+		if (connector->connector_type != DRM_MODE_CONNECTOR_HDMIA ||
+		    !connector->display_info.is_hdmi ||
+		    state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB ||
+		    !(sink->eotf & BIT(HDMI_EOTF_TRADITIONAL_GAMMA_SDR)) ||
+		    !(sink->metadata_type & BIT(HDMI_STATIC_METADATA_TYPE1)) ||
+		    dm_state->dv_standard || dm_state->lldv_format ||
+		    state->hdr10plus_metadata)
+			return 0;
+
+		ret = hdmi_drm_infoframe_init(&frame);
+	} else {
+		ret = drm_hdmi_infoframe_set_hdr_metadata(&frame, state);
+	}
 	if (ret)
 		return ret;
 
@@ -2629,6 +2953,12 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
 		return -EINVAL;
 
 	trace_amdgpu_dm_connector_atomic_check(new_con_state);
+	if (drm_connector_check_hdr10plus(new_con_state) ||
+	    (new_con_state->hdr10plus_metadata &&
+	     amdgpu_dm_dv_transport(to_dm_connector_state(new_con_state))) ||
+	    (to_dm_connector_state(new_con_state)->lldv_format &&
+	     to_dm_connector_state(new_con_state)->dv_standard))
+		return -EINVAL;
 
 	if (conn->connector_type == DRM_MODE_CONNECTOR_DisplayPort) {
 		ret = drm_dp_mst_root_conn_atomic_check(new_con_state, &aconn->mst_mgr);
@@ -2637,8 +2967,26 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
 	}
 
 	crtc = new_con_state->crtc;
-	if (!crtc)
+	if (!crtc) {
+		to_dm_connector_state(new_con_state)->lldv_format = 0;
 		return 0;
+	}
+
+	if (to_dm_connector_state(new_con_state)->dv_standard !=
+	    to_dm_connector_state(old_con_state)->dv_standard ||
+	    to_dm_connector_state(new_con_state)->lldv_format !=
+	    to_dm_connector_state(old_con_state)->lldv_format ||
+	    !!new_con_state->hdr10plus_metadata != !!old_con_state->hdr10plus_metadata ||
+	    to_dm_connector_state(new_con_state)->hdr10_deep_color !=
+	    to_dm_connector_state(old_con_state)->hdr10_deep_color ||
+	    to_dm_connector_state(new_con_state)->sdr_bt2020_deep_color !=
+	    to_dm_connector_state(old_con_state)->sdr_bt2020_deep_color) {
+		new_crtc_state = drm_atomic_get_crtc_state(state, crtc);
+		if (IS_ERR(new_crtc_state))
+			return PTR_ERR(new_crtc_state);
+		/* Entry and exit are real modesets, not a late infoframe update. */
+		new_crtc_state->mode_changed = true;
+	}
 
 	if (new_con_state->privacy_screen_sw_state != old_con_state->privacy_screen_sw_state) {
 		new_crtc_state = drm_atomic_get_crtc_state(state, crtc);
@@ -3244,7 +3592,8 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
 	aconnector->dc_link = link;
 	aconnector->base.interlace_allowed = false;
 	aconnector->base.doublescan_allowed = false;
-	aconnector->base.stereo_allowed = false;
+	/* HDMI only: DP->HDMI dongles reject 3D timings in link validation */
+	aconnector->base.stereo_allowed = connector_type == DRM_MODE_CONNECTOR_HDMIA;
 	aconnector->base.dpms = DRM_MODE_DPMS_OFF;
 	aconnector->hpd.hpd = AMDGPU_HPD_NONE; /* not used */
 	aconnector->audio_inst = -1;
@@ -3306,6 +3655,8 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
 	if (connector_type == DRM_MODE_CONNECTOR_HDMIA
 		|| (connector_type == DRM_MODE_CONNECTOR_DisplayPort && !aconnector->mst_root))
 		drm_connector_attach_broadcast_rgb_property(&aconnector->base);
+	amdgpu_dm_sdr_bt2020_attach(aconnector);
+	amdgpu_dm_dv_attach(aconnector);
 
 	drm_object_attach_property(&aconnector->base.base,
 				adev->mode_info.underscan_property,
@@ -3326,6 +3677,7 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
 	if (connector_type == DRM_MODE_CONNECTOR_HDMIA) {
 		/* Content Type is currently only implemented for HDMI. */
 		drm_connector_attach_content_type_property(&aconnector->base);
+		drm_connector_attach_hdr10plus_metadata_property(&aconnector->base);
 	}
 
 	if (connector_type == DRM_MODE_CONNECTOR_HDMIA) {

@@ -31,6 +31,7 @@
 #include "dc.h"
 #include "amdgpu.h"
 #include "amdgpu_dm.h"
+#include "amdgpu_dm_dv.h"
 #include "amdgpu_dm_crtc.h"
 #include "amdgpu_dm_psr.h"
 #include "amdgpu_dm_replay.h"
@@ -66,6 +67,8 @@ amdgpu_dm_is_timing_unchanged_for_freesync(struct drm_crtc_state *old_crtc_state
 	new_mode = &new_crtc_state->mode;
 
 	if (old_mode->clock       == new_mode->clock &&
+	    (old_mode->flags & DRM_MODE_FLAG_3D_MASK) ==
+	    (new_mode->flags & DRM_MODE_FLAG_3D_MASK) &&
 	    old_mode->hdisplay    == new_mode->hdisplay &&
 	    old_mode->vdisplay    == new_mode->vdisplay &&
 	    old_mode->htotal      == new_mode->htotal &&
@@ -127,7 +130,9 @@ void amdgpu_dm_get_freesync_config_for_crtc(
 
 	aconnector = to_amdgpu_dm_connector(new_con_state->base.connector);
 
-	new_crtc_state->vrr_supported = new_con_state->freesync_capable &&
+	/* No FreeSync capability InfoFrame while bytes carry the DV tunnel. */
+	new_crtc_state->vrr_supported = !amdgpu_dm_dv_transport(new_con_state) &&
+					new_con_state->freesync_capable &&
 					vrefresh >= aconnector->min_vfreq &&
 					vrefresh <= aconnector->max_vfreq;
 
@@ -183,6 +188,18 @@ static bool dm_dp_in_hdr_mode(const struct dc_stream_state *stream)
 		return false;
 
 	return hdr->sb[DP_HDR_SDP_EOTF_IDX] == HDMI_EOTF_SMPTE_ST2084;
+}
+
+static bool amdgpu_dm_hdmi_content_owns_vsif(const struct dc_stream_state *stream,
+					     const struct dm_crtc_state *crtc)
+{
+	const struct dc_info_packet *packet = &stream->vsp_infopacket;
+	u32 oui = packet->sb[1] | (packet->sb[2] << 8) | (packet->sb[3] << 16);
+
+	return stream->dv_standard || stream->timing.hdmi_vic ||
+	       (crtc->base.mode.flags & DRM_MODE_FLAG_3D_MASK) ||
+	       (packet->valid && packet->hb0 == HDMI_INFOFRAME_TYPE_VENDOR &&
+		oui == HDMI_HDR10PLUS_IEEE_OUI);
 }
 
 void amdgpu_dm_update_freesync_state_on_stream(
@@ -264,20 +281,16 @@ void amdgpu_dm_update_freesync_state_on_stream(
 		 TRANSFER_FUNC_PQ2084 :
 		 TRANSFER_FUNC_UNKNOWN;
 
-	mod_freesync_build_vrr_infopacket(
-		dm->freesync_module,
-		new_stream,
-		&vrr_params,
-		packet_type,
-		app_tf,
-		&vrr_infopacket,
-		pack_sdp_v1_3);
+	if (!new_stream->dv_standard)
+		mod_freesync_build_vrr_infopacket(dm->freesync_module, new_stream,
+						&vrr_params, packet_type, app_tf,
+						&vrr_infopacket, pack_sdp_v1_3);
 
 	/*
 	 * If the sink does not support FreeSync, but it does support VRR,
 	 * we need to build a VTEM packet to enable VRR.
 	 */
-	if (aconn && !aconn->vsdb_info.freesync_supported &&
+	if (!new_stream->dv_standard && aconn && !aconn->vsdb_info.freesync_supported &&
 	    aconn->base.display_info.hdmi.vrr_cap.supported &&
 	    (new_stream->signal == SIGNAL_TYPE_HDMI_FRL ||
 	     new_stream->signal == SIGNAL_TYPE_HDMI_TYPE_A)) {
@@ -301,15 +314,16 @@ void amdgpu_dm_update_freesync_state_on_stream(
 
 	new_stream->vrr_infopacket = vrr_infopacket;
 	new_stream->vtem_infopacket = vtem_infopacket;
-	new_stream->allow_freesync = mod_freesync_get_freesync_enabled(&vrr_params);
+	new_stream->allow_freesync = !new_stream->dv_standard &&
+		mod_freesync_get_freesync_enabled(&vrr_params);
 
 	/*
 	 * HDMI ALLM: when Gaming-VRR is active (VRR_EN=1) and the sink
 	 * advertises ALLM in the SCDS, the Source shall transmit the HF-VSIF
 	 * with ALLM_Mode=1 (HDMI 2.1 Section 7.6.6).
 	 */
-	if (new_stream->signal == SIGNAL_TYPE_HDMI_TYPE_A ||
-	    new_stream->signal == SIGNAL_TYPE_HDMI_FRL) {
+	if (dc_is_hdmi_signal(new_stream->signal) &&
+	    !amdgpu_dm_hdmi_content_owns_vsif(new_stream, new_crtc_state)) {
 		struct dc_info_packet vsp_infopacket = {0};
 		bool sink_allm = aconn && aconn->base.display_info.hdmi.allm;
 		bool allm = sink_allm &&
@@ -317,7 +331,10 @@ void amdgpu_dm_update_freesync_state_on_stream(
 			 vrr_params.state == VRR_STATE_ACTIVE_FIXED);
 		bool allm_changed;
 
-		mod_build_hf_vsif_infopacket(new_stream, &vsp_infopacket, allm, allm);
+		if (allm)
+			mod_build_hf_vsif_infopacket(new_stream, &vsp_infopacket, true, true);
+		else
+			vsp_infopacket = new_stream->cb1_mode_vsp_infopacket;
 
 		allm_changed = memcmp(&new_stream->vsp_infopacket, &vsp_infopacket,
 				      sizeof(vsp_infopacket)) != 0;

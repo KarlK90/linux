@@ -16,6 +16,8 @@ struct drm_connector_state;
 struct drm_display_mode;
 struct drm_encoder;
 struct intel_connector;
+struct intel_atomic_state;
+struct intel_crtc;
 struct intel_crtc_state;
 struct intel_digital_port;
 struct intel_encoder;
@@ -31,6 +33,9 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
 			      struct intel_crtc_state *pipe_config,
 			      struct drm_connector_state *conn_state);
 void intel_hdmi_encoder_shutdown(struct intel_encoder *encoder);
+int intel_hdmi_hdr10plus_check(struct intel_atomic_state *state, struct intel_crtc *crtc);
+bool intel_hdmi_hdr10plus_present(const struct intel_crtc_state *state);
+void intel_hdmi_hdr10plus_update(struct intel_atomic_state *state, struct intel_crtc *crtc);
 bool intel_hdmi_handle_sink_scrambling(struct intel_encoder *encoder,
 				       struct drm_connector *connector,
 				       bool high_tmds_clock_ratio,
@@ -40,6 +45,7 @@ void intel_infoframe_init(struct intel_digital_port *dig_port);
 u32 intel_hdmi_infoframes_enabled(struct intel_encoder *encoder,
 				  const struct intel_crtc_state *crtc_state);
 u32 intel_hdmi_infoframe_enable(unsigned int type);
+bool intel_hdmi_uses_gmp_hdr(const struct intel_crtc_state *crtc_state);
 void intel_hdmi_read_gcp_infoframe(struct intel_encoder *encoder,
 				   struct intel_crtc_state *crtc_state);
 void intel_hdmi_fastset_infoframes(struct intel_encoder *encoder,

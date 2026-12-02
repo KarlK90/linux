@@ -1188,6 +1188,87 @@ unlock:
 }
 DEFINE_SHOW_ATTRIBUTE(amdgpu_current_colorspace);
 
+/* Returns the selected DC stream, not a measurement of the physical link. */
+static int amdgpu_current_stream_show(struct seq_file *m, void *data)
+{
+	static const char * const encodings[] = {
+		[PIXEL_ENCODING_RGB] = "RGB",
+		[PIXEL_ENCODING_YCBCR422] = "YCbCr422",
+		[PIXEL_ENCODING_YCBCR444] = "YCbCr444",
+		[PIXEL_ENCODING_YCBCR420] = "YCbCr420",
+	};
+	static const u8 depths[] = {
+		[COLOR_DEPTH_666] = 6, [COLOR_DEPTH_888] = 8,
+		[COLOR_DEPTH_101010] = 10, [COLOR_DEPTH_121212] = 12,
+		[COLOR_DEPTH_141414] = 14, [COLOR_DEPTH_161616] = 16,
+		[COLOR_DEPTH_999] = 9, [COLOR_DEPTH_111111] = 11,
+	};
+	static const char * const spaces[] = {
+		[COLOR_SPACE_SRGB] = "sRGB range=full",
+		[COLOR_SPACE_SRGB_LIMITED] = "sRGB range=limited",
+		[COLOR_SPACE_YCBCR601] = "BT601_YCC range=full",
+		[COLOR_SPACE_YCBCR601_LIMITED] = "BT601_YCC range=limited",
+		[COLOR_SPACE_YCBCR709] = "BT709_YCC range=full",
+		[COLOR_SPACE_YCBCR709_LIMITED] = "BT709_YCC range=limited",
+		[COLOR_SPACE_2020_RGB_FULLRANGE] = "BT2020_RGB range=full",
+		[COLOR_SPACE_2020_RGB_LIMITEDRANGE] = "BT2020_RGB range=limited",
+		[COLOR_SPACE_2020_YCBCR_FULL] = "BT2020_YCC range=full",
+		[COLOR_SPACE_2020_YCBCR_LIMITED] = "BT2020_YCC range=limited",
+		[COLOR_SPACE_ADOBERGB] = "opRGB range=unknown",
+	};
+	struct drm_crtc *crtc = m->private;
+	struct drm_device *dev = crtc->dev;
+	const struct dc_stream_state *stream;
+	unsigned int encoding, depth, space;
+	const char *signal = "unknown";
+	int res = -ENODEV;
+
+	mutex_lock(&dev->mode_config.mutex);
+	drm_modeset_lock(&crtc->mutex, NULL);
+	if (!crtc->state || !crtc->state->active)
+		goto unlock;
+
+	stream = to_dm_crtc_state(crtc->state)->stream;
+	if (!stream)
+		goto unlock;
+
+	encoding = stream->timing.pixel_encoding;
+	depth = stream->timing.display_color_depth;
+	space = stream->output_color_space;
+	switch (stream->signal) {
+	case SIGNAL_TYPE_HDMI_TYPE_A:
+		signal = "HDMI";
+		break;
+	case SIGNAL_TYPE_HDMI_FRL:
+		signal = "HDMI_FRL";
+		break;
+	case SIGNAL_TYPE_DISPLAY_PORT:
+		signal = "DP";
+		break;
+	case SIGNAL_TYPE_DISPLAY_PORT_MST:
+		signal = "DP_MST";
+		break;
+	case SIGNAL_TYPE_EDP:
+		signal = "eDP";
+		break;
+	default:
+		break;
+	}
+	seq_printf(m, "encoding=%s bpc=%u colorspace=%s signal=%s\n",
+		   encoding < ARRAY_SIZE(encodings) && encodings[encoding] ?
+		   encodings[encoding] : "unknown",
+		   depth < ARRAY_SIZE(depths) ? (unsigned int)depths[depth] : 0U,
+		   space < ARRAY_SIZE(spaces) && spaces[space] ? spaces[space] :
+		   "unknown range=unknown", signal);
+	res = 0;
+
+unlock:
+	drm_modeset_unlock(&crtc->mutex);
+	mutex_unlock(&dev->mode_config.mutex);
+	return res;
+}
+DEFINE_SHOW_ATTRIBUTE(amdgpu_current_stream);
+
 
 /*
  * Example usage:
@@ -4243,6 +4324,8 @@ void crtc_debugfs_init(struct drm_crtc *crtc)
 			    crtc, &amdgpu_current_bpc_fops);
 	debugfs_create_file("amdgpu_current_colorspace", 0644, crtc->debugfs_entry,
 			    crtc, &amdgpu_current_colorspace_fops);
+	debugfs_create_file("amdgpu_current_stream", 0444, crtc->debugfs_entry,
+			    crtc, &amdgpu_current_stream_fops);
 }
 
 /*

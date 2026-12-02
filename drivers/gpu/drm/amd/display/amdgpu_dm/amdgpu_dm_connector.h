@@ -124,6 +124,8 @@ void amdgpu_dm_update_stream_scaling_settings(struct drm_device *dev,
 bool amdgpu_dm_is_freesync_video_mode(const struct drm_display_mode *mode,
 			    struct amdgpu_dm_connector *aconnector);
 
+int amdgpu_dm_fill_hdr10plus_info_packet(const struct drm_property_blob *blob,
+					struct dc_info_packet *out);
 int amdgpu_dm_fill_hdr_info_packet(const struct drm_connector_state *state,
 			 struct dc_info_packet *out);
 

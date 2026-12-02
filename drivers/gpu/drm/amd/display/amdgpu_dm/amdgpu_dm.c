@@ -49,6 +49,7 @@
 #include "amdgpu_ucode.h"
 #include "atom.h"
 #include "amdgpu_dm.h"
+#include "amdgpu_dm_dv.h"
 #include "amdgpu_dm_plane.h"
 #include "amdgpu_dm_crtc.h"
 #include "amdgpu_dm_hdcp.h"
@@ -96,6 +97,7 @@
 #include <drm/drm_fixed.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_hdr10plus.h>
 #include <drm/drm_eld.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_vblank.h>
@@ -3910,6 +3912,7 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
 		struct dc_scaling_info scaling_infos[MAX_SURFACES];
 		struct dc_flip_addrs flip_addrs[MAX_SURFACES];
 		struct dc_stream_update stream_update;
+		struct dc_info_packet hdr10plus;
 	} *bundle;
 
 	bundle = kzalloc_obj(*bundle);
@@ -4210,6 +4213,22 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
 			flush_workqueue(dm->vblank_control_workqueue);
 
 		bundle->stream_update.stream = acrtc_state->stream;
+		{
+			struct drm_connector *connector __maybe_unused;
+			struct drm_connector_state *conn;
+			int index;
+
+			for_each_new_connector_in_state(state, connector, conn, index) {
+				if (conn->crtc != pcrtc || !conn->hdr10plus_metadata)
+					continue;
+				if (!amdgpu_dm_fill_hdr10plus_info_packet(conn->hdr10plus_metadata, &bundle->hdr10plus) &&
+				    memcmp(&bundle->hdr10plus, &acrtc_state->stream->vsp_infopacket,
+					   sizeof(bundle->hdr10plus))) {
+					bundle->stream_update.vsp_infopacket = &bundle->hdr10plus;
+					stream_update_needed = true;
+				}
+			}
+		}
 		if (new_pcrtc_state->mode_changed) {
 			bundle->stream_update.src = acrtc_state->stream->src;
 			bundle->stream_update.dst = acrtc_state->stream->dst;
@@ -5687,6 +5706,10 @@ STATIC_IFN_KUNIT int dm_update_crtc_state(struct amdgpu_display_manager *dm,
 		dm_new_conn_state = to_dm_connector_state(drm_new_conn_state);
 		dm_old_conn_state = to_dm_connector_state(drm_old_conn_state);
 
+		/* DPMS off has no SDR transport to negotiate. */
+		if (dm_new_conn_state->sdr_bt2020_deep_color && !new_crtc_state->active)
+			goto skip_modeset;
+
 		if (!drm_atomic_crtc_needs_modeset(new_crtc_state))
 			goto skip_modeset;
 
@@ -5734,10 +5757,21 @@ STATIC_IFN_KUNIT int dm_update_crtc_state(struct amdgpu_display_manager *dm,
 		 */
 		if (amdgpu_freesync_vid_mode &&
 		    dm_new_crtc_state->stream &&
+		    dm_new_conn_state->dv_standard == dm_old_conn_state->dv_standard &&
+		    dm_new_conn_state->lldv_format == dm_old_conn_state->lldv_format &&
+		    dm_new_conn_state->hdr10_deep_color == dm_old_conn_state->hdr10_deep_color &&
+		    dm_new_conn_state->sdr_bt2020_deep_color ==
+			    dm_old_conn_state->sdr_bt2020_deep_color &&
+		    amdgpu_dm_sdr_bt2020_stream_valid(dm_new_conn_state,
+						      dm_old_crtc_state->stream) &&
 		    amdgpu_dm_is_timing_unchanged_for_freesync(new_crtc_state, old_crtc_state))
 			goto skip_modeset;
 
 		if (dm_new_crtc_state->stream &&
+		    dm_new_conn_state->sdr_bt2020_deep_color ==
+			    dm_old_conn_state->sdr_bt2020_deep_color &&
+		    amdgpu_dm_sdr_bt2020_stream_valid(dm_new_conn_state,
+						      dm_old_crtc_state->stream) &&
 		    dc_is_stream_unchanged(new_stream, dm_old_crtc_state->stream) &&
 		    dc_is_stream_scaling_unchanged(new_stream, dm_old_crtc_state->stream)) {
 			new_crtc_state->mode_changed = false;
@@ -6369,6 +6403,16 @@ STATIC_IFN_KUNIT bool amdgpu_dm_crtc_mem_type_changed(struct drm_device *dev,
 }
 EXPORT_IF_KUNIT(amdgpu_dm_crtc_mem_type_changed);
 
+static bool hdr10plus_has_frame_update(struct drm_atomic_commit *state,
+				      struct drm_crtc *crtc)
+{
+	struct drm_plane_state *plane = drm_atomic_get_new_plane_state(state, crtc->primary);
+
+	/* Packet programming accompanies the primary surface update. Do not
+	 * acknowledge metadata-only commits that leave the hardware packet stale. */
+	return plane && plane->crtc == crtc && plane->fb && to_dm_plane_state(plane)->dc_state;
+}
+
 /**
  * amdgpu_dm_atomic_check() - Atomic check implementation for AMDgpu DM.
  *
@@ -6414,6 +6458,7 @@ STATIC_IFN_KUNIT int amdgpu_dm_atomic_check(struct drm_device *dev,
 	struct drm_dp_mst_topology_mgr *mgr;
 	struct drm_dp_mst_topology_state *mst_state;
 	struct dsc_mst_fairness_vars vars[MAX_PIPES] = {0};
+	u32 hdr10plus_primary_mask = drm_atomic_hdr10plus_frame_mask(state);
 
 	trace_amdgpu_dm_atomic_check_begin(state);
 
@@ -6422,6 +6467,9 @@ STATIC_IFN_KUNIT int amdgpu_dm_atomic_check(struct drm_device *dev,
 		drm_dbg_atomic(dev, "drm_atomic_helper_check_modeset() failed: %pe\n", ERR_PTR(ret));
 		goto fail;
 	}
+	ret = amdgpu_dm_dv_add_affected(state);
+	if (ret)
+		goto fail;
 
 	/* Check connector changes */
 	for_each_oldnew_connector_in_state(state, connector, old_con_state, new_con_state, i) {
@@ -6644,6 +6692,9 @@ STATIC_IFN_KUNIT int amdgpu_dm_atomic_check(struct drm_device *dev,
 		drm_dbg_atomic(dev, "drm_atomic_helper_check_planes() failed: %pe\n", ERR_PTR(ret));
 		goto fail;
 	}
+	ret = amdgpu_dm_dv_atomic_check(state);
+	if (ret)
+		goto fail;
 
 	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
 		dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
@@ -6714,8 +6765,12 @@ STATIC_IFN_KUNIT int amdgpu_dm_atomic_check(struct drm_device *dev,
 		 * penalty of locking the private state object and
 		 * allocating a new dc_state.
 		 */
-		if (state->async_update)
+		if (state->async_update) {
+			ret = amdgpu_dm_sdr_bt2020_atomic_check(state);
+			if (ret)
+				goto fail;
 			return 0;
+		}
 	}
 
 	/* Check scaling and underscan changes*/
@@ -6885,6 +6940,48 @@ STATIC_IFN_KUNIT int amdgpu_dm_atomic_check(struct drm_device *dev,
 
 		dm_new_crtc_state->update_type = needs_dc_state_realloc ?
 			UPDATE_TYPE_FULL : UPDATE_TYPE_FAST;
+	}
+
+	/* DC validation must not turn a byte-preserving tunnel into a color
+	 * pipeline. Recheck after global validation as well as before fast paths.
+	 */
+	ret = amdgpu_dm_dv_atomic_check(state);
+	if (ret)
+		goto fail;
+
+	/* Native DC validation/format selection owns the final depth. Never
+	 * promote a requested max bpc or framebuffer depth into a link guarantee. */
+	ret = amdgpu_dm_hdr10_atomic_check(state);
+	if (ret)
+		goto fail;
+	ret = amdgpu_dm_sdr_bt2020_atomic_check(state);
+	if (ret)
+		goto fail;
+	{
+		struct drm_connector *connector __maybe_unused;
+		struct drm_connector_state *conn;
+		int index;
+
+		for_each_new_connector_in_state(state, connector, conn, index) {
+			struct drm_crtc_state *crtc_state;
+			struct dc_stream_state *stream;
+
+			if (!conn->hdr10plus_metadata)
+				continue;
+			crtc_state = drm_atomic_get_new_crtc_state(state, conn->crtc);
+			stream = crtc_state ? to_dm_crtc_state(crtc_state)->stream : NULL;
+			if (!conn->crtc || !(hdr10plus_primary_mask & drm_crtc_mask(conn->crtc)) ||
+			    drm_connector_check_hdr10plus(conn) || !stream ||
+			    !crtc_state->active || !hdr10plus_has_frame_update(state, conn->crtc) ||
+			    !dc_is_hdmi_signal(stream->signal) ||
+			    stream->timing.hdmi_vic ||
+			    amdgpu_dm_convert_dc_color_depth_into_bpc(stream->timing.display_color_depth) < 10 ||
+			    crtc_state->async_flip ||
+			    (crtc_state->mode.flags & DRM_MODE_FLAG_3D_MASK)) {
+				ret = -EINVAL;
+				goto fail;
+			}
+		}
 	}
 
 	/* Must be success */
