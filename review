@@ -1,0 +1,368 @@
+
+Findings:
+  Critical: 0  High: 0  Medium: 1  Low: 9
+
+  --- Patch [1] platform/x86: it5570_ami_wmi: add support for power profiles ---
+  [Low] platform/x86: it5570_ami_wmi: 2-byte WMI input ignores per-method [in] size
+
+  --- Patch [2] hwmon: it5570_ami_ec: add support for ite it5570 sensors ---
+  [Low] hwmon: it5570_ami_ec docs claim board/fan-curve maps are verified, contradicting changelog
+  [Low] hwmon: it5570_ami_ec driver and docs missing from MAINTAINERS
+  [Medium] hwmon: it5570_ami_ec: it5570_ami_read_pwm_enable() mis-decodes pwmN_enable (full-speed branch dead, auto mode reported as 0)
+  [Low] hwmon: it5570_ami_ec: non-standard pwmN_auto_slope attribute exported without ABI justification
+  [Low] hwmon: it5570_ami_ec: DMI board table duplicates the list in drivers/platform/x86/it5570_ami_wmi.c
+  [Low] hwmon: it5570_ami_ec: inconsistent Kconfig help text indentation
+  [Low] hwmon: it5570_ami_ec rebuilds hwmon channel info dynamically although counts are compile-time constants
+  [Low] hwmon: it5570_ami_ec docs claim verified fan-curve layout that changelog admits is best-effort
+  [Low] hwmon: it5570_ami_ec read_pwm_enable() dead branch misreports full-speed and automatic modes
+
+
+Inline Review:
+--- Patch [1]: platform/x86: it5570_ami_wmi: add support for power profiles ---
+commit 77bc58cb360c1801a11d03576df48b718d141486
+Author: Stefan Kerkmann <s.kerkmann@pengutronix.de>
+
+platform/x86: it5570_ami_wmi: add support for power profiles
+
+This adds a driver for the ITE IT5570 AMI WMI interface found on GMKTec
+barebones and their rebrands, registering a platform profile device that maps
+the quiet, balanced and performance profiles onto the WMI power modes.
+
+> diff --git a/drivers/platform/x86/it5570_ami_wmi.c b/drivers/platform/x86/it5570_ami_wmi.c
+> new file mode 100644
+> index 000000000000..68572ca45740
+> --- /dev/null
+> +++ b/drivers/platform/x86/it5570_ami_wmi.c
+> @@ -0,0 +1,315 @@
+> +// SPDX-License-Identifier: GPL-2.0
+> +/*
+> + * ITE IT5570 AMI WMI driver
+> + *
+> + * Currently supports power profile switching.
+> + *
+
+[ ... ]
+
+> +struct it5570_ami_wmi_request {
+> +	u8 command;
+> +	u8 payload[2];
+> +} __packed;
+> +
+> +struct it5570_ami_wmi_response {
+> +	u8 payload;
+> +};
+> +
+
+[ ... ]
+
+> +static int it5570_ami_call(struct it5570_ami_data *data,
+> +			   const struct it5570_ami_wmi_request *request,
+> +			   struct it5570_ami_wmi_response *response)
+> +{
+> +	struct wmi_buffer in = { .length = sizeof(request->payload),
+> +				 .data = (void *)&request->payload };
+> +	struct wmi_buffer out_buf = {};
+> +	int ret;
+> +
+> +	ret = wmidev_invoke_method(data->wdev, 0, request->command, &in,
+> +				   &out_buf, sizeof(u8));
+> +	if (ret)
+> +		return ret;
+> +
+> +	u8 *result __free(kfree) = out_buf.data;
+> +
+> +	if (it5570_ami_cmd_return_is_error(request->command, result[0]))
+> +		return -EIO;
+> +
+> +	if (response)
+> +		response->payload = result[0];
+> +
+> +	return 0;
+> +}
+
+[Severity: Low]
+Does it5570_ami_call() send the input size each method expects? The
+documentation added by this patch says the transmitted buffer bytes map onto
+the [in] parameters of the MOF method, which is one byte for SetPowerMode and
+none for GetPowerMode, yet one two-byte frame is used for both.
+
+Only payload[0] is ever assigned, in it5570_ami_profile_set(), so the second
+byte is always zero and has no defined meaning; command is passed separately as
+the method ID and is never part of the buffer. wmidev_invoke_method() hands the
+length on to WMAA unchanged, so any size check happens in firmware.
+
+If a board's WMAA rejects the over-long Arg2, the EC returns 0xff, which
+it5570_ami_cmd_return_is_error() maps to -EIO, and both profile_get and
+profile_set then fail permanently. Only the K12 was tested, so the remaining
+DMI entries are exactly the ones that could run into this. Could the length
+follow the method instead, one byte for SetPowerMode and an empty buffer for
+GetPowerMode?
+
+--- Patch [2]: hwmon: it5570_ami_ec: add support for ite it5570 sensors ---
+commit 9ed0cfc23de0b26197191a9d6f9678bc0a46597c
+Author: Stefan Kerkmann <s.kerkmann@pengutronix.de>
+
+hwmon: it5570_ami_ec: add support for ite it5570 sensors
+
+This adds a driver for the fan and temperature sensors of the ITE IT5570
+embedded controller, accessed through the ACPI EC interface and matched by
+DMI vendor, product name and BIOS version. It exposes four temperature
+inputs, two tachometers and two PWM channels, plus fan curve attributes on
+boards where the curve registers are known.
+
+> diff --git a/Documentation/hwmon/it5570_ami_ec.rst b/Documentation/hwmon/it5570_ami_ec.rst
+> new file mode 100644
+> index 000000000000..3d9218f21bd0
+> --- /dev/null
+> +++ b/Documentation/hwmon/it5570_ami_ec.rst
+> @@ -0,0 +1,131 @@
+> +.. SPDX-License-Identifier: GPL-2.0-or-later
+
+[ ... ]
+
+> +Support is not vendor-specific: the boards listed above are the currently
+> +verified set, and any board using the IT5570 with a compatible AMI BIOS and
+> +the same register layout can be added.
+> +
+> +All supported boards share the same sensor register layout: two PWM
+> +channels (FAN1/FAN2), two tachometers and four temperature inputs. The
+> +manual fan curve registers are not described in the ACPI tables; their
+> +offsets were determined by inspecting the EC memory and are only used on
+> +boards where they have been verified.
+
+[ ... ]
+
+> +* The fan curve register offsets were discovered empirically and are
+> +  verified only for the listed BIOS versions.
+
+[Severity: Low]
+The changelog says only the NucBox K12 was captured from a running machine,
+and that curve support elsewhere was added "in a best-effort manner"
+because the BIOS merely contained the string "Manual PWM Mode". This text
+and the limitation bullet above say the opposite: the listed boards are
+"the currently verified set" and the curve offsets are "verified only for
+the listed BIOS versions". Ten DMI entries hand out
+it5570_with_pwm_curves, that is writes to the undocumented registers
+0xa0..0xab, but only one of those boards was ever validated on hardware.
+Since those registers are writable from userspace, can the combinations
+derived from BIOS images be labeled as unverified, or dropped?
+
+[ ... ]
+
+> diff --git a/drivers/hwmon/Kconfig b/drivers/hwmon/Kconfig
+> index 18c682e1a475..92565f784b67 100644
+> --- a/drivers/hwmon/Kconfig
+> +++ b/drivers/hwmon/Kconfig
+> @@ -943,6 +943,21 @@ config SENSORS_ISL28022
+>  	  This driver can also be built as a module. If so, the module
+>  	  will be called isl28022.
+> 
+> +config SENSORS_IT5570_AMI_EC
+> +	tristate "ITE IT5570 AMI EC hwmon driver"
+> +	depends on ACPI_EC
+> +	depends on DMI
+> +	help
+> +	 If you say yes here you get support for fan control and
+> +	 temperature sensors of the ITE IT5570 embedded controller
+> +	 as used with a compatible AMI BIOS implementation. The
+> +	 driver binds only to DMI-matched boards with a verified
+> +	 register layout, accessed through the kernel's ACPI
+> +	 embedded controller interface.
+> +
+> +	  This driver can also be built as a module. If so, the module
+> +	  will be called it5570_ami_ec.
+> +
+
+[Severity: Low]
+Is the register layout verified for the boards whose fan curve offsets
+were only inferred from BIOS images? Ten DMI entries select
+it5570_with_pwm_curves, while the changelog admits that curve support for
+everything except the NucBox K12 is best-effort. Someone reading this help
+text, or the "verified only for the listed BIOS versions" note in the
+driver documentation, cannot tell which offsets were actually tested.
+
+[Severity: Low]
+The first help paragraph is indented with a tab and one space, while the
+module paragraph below it uses a tab and two spaces, as do the surrounding
+entries. The rendered help text ends up misaligned.
+
+> diff --git a/drivers/hwmon/Makefile b/drivers/hwmon/Makefile
+> index d4c345ed7261..673e99f98c97 100644
+> --- a/drivers/hwmon/Makefile
+> +++ b/drivers/hwmon/Makefile
+> @@ -112,6 +112,7 @@ obj-$(CONFIG_SENSORS_INA238)	+= ina238.o
+>  obj-$(CONFIG_SENSORS_INA3221)	+= ina3221.o
+>  obj-$(CONFIG_SENSORS_INTEL_M10_BMC_HWMON) += intel-m10-bmc-hwmon.o
+>  obj-$(CONFIG_SENSORS_ISL28022)	+= isl28022.o
+> +obj-$(CONFIG_SENSORS_IT5570_AMI_EC)	+= it5570_ami_ec.o
+>  obj-$(CONFIG_SENSORS_IT87)	+= it87.o
+>  obj-$(CONFIG_SENSORS_JC42)	+= jc42.o
+>  obj-$(CONFIG_SENSORS_K8TEMP)	+= k8temp.o
+
+[Severity: Low]
+Neither this file nor Documentation/hwmon/it5570_ami_ec.rst is covered by
+MAINTAINERS. The only IT5570 section there is "IT5570 AMI WMI DRIVER",
+which lists just the WMI driver and its documentation, so
+get_maintainer.pl finds no maintainer or list for the new driver.
+submitting-patches.rst asks new drivers to add themselves to MAINTAINERS;
+can the two file patterns be added to the existing entry?
+
+> diff --git a/drivers/hwmon/it5570_ami_ec.c b/drivers/hwmon/it5570_ami_ec.c
+> new file mode 100644
+> index 000000000000..4af629e81b84
+> --- /dev/null
+> +++ b/drivers/hwmon/it5570_ami_ec.c
+> @@ -0,0 +1,1066 @@
+
+[ ... ]
+
+> +/* PWM channels with a fan curve, for boards with a verified curve map. */
+> +static const struct it5570_ami_pwm_regs pwm_with_curve[] = {
+> +	{ .duty_ctrl = 0x33, .curve = &pwm_fan_curves[0] },
+> +	{ .duty_ctrl = 0x34, .curve = &pwm_fan_curves[1] },
+> +};
+> +
+> +static const struct it5570_ami_tachometer_regs tach_default[] = {
+
+[ ... ]
+
+> +static const struct dmi_system_id it5570_ami_dmi[] = {
+> +	{
+> +		/* GMKTec NucBox EVO-T1, BIOS 2.04 */
+> +		.matches = {
+> +			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "GMKtec"),
+> +			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "NucBox_EVO-T1"),
+> +			DMI_EXACT_MATCH(DMI_BIOS_VERSION, "2.04"),
+> +		},
+> +		.driver_data = (void *)&it5570_with_pwm_curves,
+> +	},
+
+[ ... ]
+
+[Severity: Low]
+This board list duplicates it5570_ami_ids[] in
+drivers/platform/x86/it5570_ami_wmi.c, added by the immediately preceding
+commit 77bc58cb360c ("platform/x86: it5570_ami_wmi: add support for power
+profiles"), and the two have already drifted: the WMI table matches vendor
+and product only and lacks the NucBox K4/K5/K6/M6 entries, while this one
+adds BIOS version matching. A new board now needs the same edit in two
+drivers and in the documentation, and a board present in only one of them
+silently gets one feature but not the other. Could the list be shared?
+
+[ ... ]
+
+> +static int it5570_ami_read_pwm_enable(const struct it5570_ami_pwm_regs *pwm,
+> +				      long *val)
+> +{
+> +	const struct it5570_ami_fan_curve_regs *curve = pwm->curve;
+> +	int ret;
+> +	u8 reg;
+> +
+> +	ret = ec_read(pwm->duty_ctrl, &reg);
+> +	if (ret)
+> +		return ret;
+> +
+> +	if (reg & IT5570_AMI_DUTY_MANUAL_MODE) {
+> +		*val = PWM_MODE_MANUAL;
+> +		return 0;
+> +	}
+> +
+> +	if (reg == (IT5570_AMI_DUTY_MANUAL_MODE | IT5570_AMI_FAN_DUTY_MAX)) {
+> +		*val = PWM_MODE_FULL_SPEED;
+> +		return 0;
+> +	}
+> +
+> +	*val = PWM_MODE_FULL_SPEED;
+> +
+> +	if (curve) {
+> +		ret = ec_read(curve->reg[IT5570_AMI_CURVE_ENABLE], &reg);
+> +		if (ret)
+> +			return ret;
+> +
+> +		if (reg) {
+> +			*val = PWM_MODE_CURVE;
+> +			return 0;
+> +		}
+> +	}
+> +
+> +	return 0;
+> +}
+
+[Severity: Medium]
+Is the full-speed branch of it5570_ami_read_pwm_enable() reachable? The
+first check returns PWM_MODE_MANUAL for any value with
+IT5570_AMI_DUTY_MANUAL_MODE set, and the next one compares against
+IT5570_AMI_DUTY_MANUAL_MODE | IT5570_AMI_FAN_DUTY_MAX, that is 0x80 | 100,
+which has bit 7 set and was already consumed. The write path programs full
+speed as exactly that value, so "echo 0 > pwmN_enable" followed by a read
+reports 1, and the documented full-speed state can never be observed.
+
+[Severity: Low]
+The opposite happens in the automatic state: after writing 2, bit 7 is
+clear and the curve is disabled, so the function falls through to
+"*val = PWM_MODE_FULL_SPEED" and reports 0, the value that means full
+speed according to sysfs-class-hwmon. PWM_MODE_AUTO is never returned for
+any state, so a fan daemon reading the mode back sees the inverse of the
+actual control mode.
+
+[ ... ]
+
+> +static int it5570_ami_add_hwmon_type(struct device *dev,
+> +				     const struct hwmon_channel_info **info,
+> +				     unsigned int *idx,
+> +				     enum hwmon_sensor_types type,
+> +				     unsigned int count, u32 config)
+> +{
+> +	struct hwmon_channel_info *channel;
+> +	unsigned int i;
+> +	u32 *cfg;
+> +
+> +	channel = devm_kzalloc(dev, sizeof(*channel), GFP_KERNEL);
+> +	cfg = devm_kcalloc(dev, count + 1, sizeof(*cfg), GFP_KERNEL);
+> +	if (!channel || !cfg)
+> +		return -ENOMEM;
+> +
+> +	for (i = 0; i < count; i++)
+> +		cfg[i] = config;
+> +
+> +	channel->type = type;
+> +	channel->config = cfg;
+> +	info[(*idx)++] = channel;
+> +
+> +	return 0;
+> +}
+> +
+> +static int it5570_ami_build_hwmon_info(struct device *dev,
+> +				       struct it5570_ami_data *data)
+> +{
+
+[ ... ]
+
+[Severity: Low]
+Does the channel info need to be built at runtime? Both board variants have
+four temperature, two fan and two PWM channels, so HWMON_CHANNEL_INFO() can
+provide the arrays statically, the way minisforum-um780xtx.c does. As
+written, probe allocates six objects and grows three -ENOMEM paths for data
+that never varies.
+
+[ ... ]
+
+> +	{
+> +		.name = "auto_slope",
+> +		.field = IT5570_AMI_CURVE_SLOPE,
+> +		.max = 5,
+> +		.mul = 1,
+> +		.div = 1,
+> +		.writable = true,
+> +	},
+> +};
+
+[Severity: Low]
+pwmN_auto_slope is not a standard hwmon attribute, and the documentation
+added by this patch states that the register's semantics "are not
+documented by ITE". submitting-patches.rst asks that non-standard
+attributes be discussed on the list and justified in detail, because the
+name becomes ABI once merged. Should this be dropped until the encoding is
+understood?
+
+Tokens: 25536555 in / 928293 out / 23940608 cached
